@@ -8,12 +8,13 @@ Usage:
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from robot_readiness import after_success, when_ready
 
 
 def generate_launch_description():
@@ -58,14 +59,17 @@ def generate_launch_description():
 			'slam_params_file': os.path.join(pkg_dir, 'config', 'mapper_params_sim.yaml'),
 			'use_sim_time': 'true',
 		}.items(),
-		condition=IfCondition(LaunchConfiguration('slam')),
 	)
 
+	check_slam = GroupAction(
+		condition=IfCondition(LaunchConfiguration('slam')),
+		actions=when_ready('wait_sensors', [slam], use_sim_time=True),
+	)
+	spawn_robot = after_success(spawn, [check_slam], 'spawn_entity')
 	return LaunchDescription([
 		DeclareLaunchArgument('slam', default_value='true',
 			description='set to false to disable SLAM (e.g. when using Nav2)'),
 		gazebo,
 		state_pub,
-		TimerAction(period=2.0, actions=[spawn]),
-		TimerAction(period=4.0, actions=[slam]),
+		*when_ready('wait_gazebo', spawn_robot, use_sim_time=True),
 	])

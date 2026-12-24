@@ -2,7 +2,7 @@
 
 Algorithm stack:
   - robot_rplidar (自研: SLAMTEC SDK v2.1.0): Sensitivity scan + angle_compensate
-  - astra_camera (开源: OpenNI2):             depth stream  (/camera/depth/image_raw)
+  - astra_camera (开源: OpenNI2):             depth stream  (/depth/image_raw)
   - v4l2_camera  (开源: UVC):                color stream (/camera/color/image_raw, YUYV 640x480)
 
 Usage:
@@ -10,10 +10,29 @@ Usage:
 """
 
 import os
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import TimerAction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+from robot_readiness import when_ready
+
+
+def optional_driver(package, executable, actions):
+	"""Keep laser navigation available on installations without vision packages."""
+	def resolve(context):
+		try:
+			binary = os.path.join(get_package_prefix(package), 'lib', package, executable)
+			if os.access(binary, os.X_OK):
+				return actions
+		except PackageNotFoundError:
+			pass
+		return [LogInfo(msg=f'[WARN] Missing {package}/{executable}, skipping this vision branch')]
+
+	return OpaqueFunction(function=resolve)
 
 
 def generate_launch_description():
@@ -59,8 +78,18 @@ def generate_launch_description():
 		],
 	)
 
+	ai = IncludeLaunchDescription(PythonLaunchDescriptionSource(
+		PathJoinSubstitution([FindPackageShare('robot_ai'), 'launch', 'ai.launch.py'])))
+	start_ai = GroupAction(
+		condition=IfCondition(LaunchConfiguration('enable_ai')),
+		actions=when_ready('wait_rgb', [optional_driver('robot_ai', 'object_detector_node', [ai])]),
+	)
+	start_rgb = optional_driver('v4l2_camera', 'v4l2_camera_node', [astra_rgb, start_ai])
 	return LaunchDescription([
+		DeclareLaunchArgument('enable_ai', default_value='false'),
 		lidar,
-		TimerAction(period=2.0, actions=[astra_depth]),
-		TimerAction(period=5.0, actions=[astra_rgb]),
+		optional_driver('astra_camera', 'astra_camera_node', [
+			astra_depth,
+			*when_ready('wait_depth', [start_rgb]),
+		]),
 	])

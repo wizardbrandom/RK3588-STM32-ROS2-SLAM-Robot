@@ -24,7 +24,7 @@
 	</gazebo>
 
 	<!-- LiDAR -->
-	<gazebo reference="laser_frame">
+	<gazebo reference="laser">
 		<sensor type="ray" name="laser">
 			<update_rate>8</update_rate>
 			<ray>
@@ -48,7 +48,7 @@
 			<plugin name="laser_plugin" filename="libgazebo_ros_ray_sensor.so">
 				<ros><remapping>~/out:=/scan</remapping></ros>
 				<output_type>sensor_msgs/LaserScan</output_type>
-				<frame_name>laser_frame</frame_name>
+				<frame_name>laser</frame_name>
 			</plugin>
 		</sensor>
 	</gazebo>
@@ -107,7 +107,7 @@
 	<gazebo reference="pillar_rl"><material>Gazebo/Grey</material></gazebo>
 	<gazebo reference="pillar_rr"><material>Gazebo/Grey</material></gazebo>
 	<!-- LiDAR blue -->
-	<gazebo reference="laser_frame"><material>Gazebo/Blue</material></gazebo>
+	<gazebo reference="laser"><material>Gazebo/Blue</material></gazebo>
 	<!-- Camera red -->
 	<gazebo reference="camera_link"><material>Gazebo/Red</material></gazebo>
 	<!-- Wheel black -->

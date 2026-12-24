@@ -1,0 +1,42 @@
+# Deadlines use wall time even when Gazebo's /clock is paused.
+/**:
+  ros__parameters:
+    timeout: 30.0
+    required_frames: 5
+    max_age: 0.5
+    scan: {topic: /scan, min_hz: 5.0}
+    odom: {topic: /odom, min_hz: 10.0}
+    wheels: {topic: /odom_raw, min_hz: 20.0}
+    imu: {topic: /imu, min_hz: 20.0}
+    depth: {topic: /depth/image_raw, min_hz: 5.0}
+    rgb: {topic: /camera/color/image_raw, min_hz: 5.0}
+
+wait_depth:
+  ros__parameters:
+    streams: [depth]
+    timeout: 15.0
+wait_rgb:
+  ros__parameters:
+    streams: [rgb]
+    timeout: 15.0
+wait_sensors:
+  ros__parameters:
+    streams: [scan, odom]
+    transforms: [odom/base_footprint, base_footprint/laser]
+wait_localization:
+  ros__parameters:
+    streams: [scan, odom]
+    transforms: [map/odom, odom/base_footprint, base_footprint/laser]
+    lifecycle_nodes: [/map_server, /amcl]
+    timeout: 60.0
+wait_navigation:
+  ros__parameters:
+    streams: [scan, odom]
+    transforms: [map/odom, odom/base_footprint, base_footprint/laser]
+    lifecycle_nodes: [/amcl, /bt_navigator, /controller_server, /planner_server]
+    services: [/navigate_to_pose/_action/send_goal]
+    timeout: 60.0
+wait_gazebo:
+  ros__parameters:
+    services: [/spawn_entity]
+    timeout: 60.0
