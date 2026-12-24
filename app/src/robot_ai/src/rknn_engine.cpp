@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace robot_ai {
 
@@ -39,12 +40,25 @@ bool RknnEngine::init(const std::string& model_path, rknn_core_mask core_mask) {
     fprintf(stderr, "[rknn_engine] query IN_OUT_NUM failed\n");
     return false;
   }
+  // The YOLO decoder consumes exactly three groups of three tensors.
+  if (io_num_.n_input != 1 || io_num_.n_output != 9) {
+    fprintf(stderr, "[rknn_engine] expected one input and nine YOLO outputs\n");
+    return false;
+  }
 
   memset(&input_attr_, 0, sizeof(input_attr_));
   input_attr_.index = 0;
   ret = rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &input_attr_, sizeof(input_attr_));
   if (ret < 0) {
     fprintf(stderr, "[rknn_engine] query INPUT_ATTR failed\n");
+    return false;
+  }
+
+  const auto& dims = input_attr_.dims;
+  if (input_attr_.n_dims != 4 || input_attr_.fmt != RKNN_TENSOR_NHWC ||
+      dims[0] != 1 || dims[3] != 3 || !dims[1] || !dims[2] ||
+      dims[1] > std::numeric_limits<uint32_t>::max() / 3 / dims[2]) {
+    fprintf(stderr, "[rknn_engine] expected a single NHWC RGB image\n");
     return false;
   }
 
@@ -65,7 +79,7 @@ bool RknnEngine::init(const std::string& model_path, rknn_core_mask core_mask) {
   inputs_[0].type = RKNN_TENSOR_UINT8;
   inputs_[0].size = input_attr_.dims[0] * input_attr_.dims[1] * input_attr_.dims[2] * input_attr_.dims[3];
 
-  // Query all output attributes and pre-allocate want_float for FP32 output
+  // Query output attributes and request runtime-owned FP32 output buffers.
   memset(output_attrs_, 0, sizeof(output_attrs_));
   memset(outputs_, 0, sizeof(outputs_));
   for (int i = 0; i < io_num_.n_output; i++) {
@@ -75,14 +89,8 @@ bool RknnEngine::init(const std::string& model_path, rknn_core_mask core_mask) {
       fprintf(stderr, "[rknn_engine] query OUTPUT_ATTR[%d] failed\n", i);
       return false;
     }
+    outputs_[i].index = i;
     outputs_[i].want_float = 1;  // always get FP32 output
-  }
-
-  // Allocate aligned input buffer for NHWC uint8 (cv::Mat data may not be aligned)
-  input_buf_ = new uint8_t[inputs_[0].size];
-  if (!input_buf_) {
-    fprintf(stderr, "[rknn_engine] alloc input buffer failed\n");
-    return false;
   }
 
   printf("[rknn_engine] Init OK: %dx%d, %d inputs, %d outputs (quant=%d)\n",
@@ -91,16 +99,12 @@ bool RknnEngine::init(const std::string& model_path, rknn_core_mask core_mask) {
   return true;
 }
 
-bool RknnEngine::run(const uint8_t* img_data) {
-  if (!initialized_) return false;
-
-  // Free previous output buffers to avoid memory leak (each output_get allocates new)
-  rknn_outputs_release(ctx_, io_num_.n_output, outputs_);
-
-  // Copy to aligned buffer (NPU DMA requires proper alignment)
-  memcpy(input_buf_, img_data, inputs_[0].size);
-  inputs_[0].buf = input_buf_;
+bool RknnEngine::run(uint8_t* img_data, size_t bytes) {
+  if (!initialized_ || !img_data || bytes != inputs_[0].size) return false;
+  release_outputs();
+  inputs_[0].buf = img_data;
   int ret = rknn_inputs_set(ctx_, 1, inputs_);
+  inputs_[0].buf = nullptr;
   if (ret < 0) { fprintf(stderr, "[rknn_engine] inputs_set failed: %d\n", ret); return false; }
 
   ret = rknn_run(ctx_, nullptr);
@@ -108,16 +112,22 @@ bool RknnEngine::run(const uint8_t* img_data) {
 
   ret = rknn_outputs_get(ctx_, io_num_.n_output, outputs_, nullptr);
   if (ret < 0) { fprintf(stderr, "[rknn_engine] outputs_get failed: %d\n", ret); return false; }
-
+  outputs_ready_ = true;
   return true;
 }
 
-void RknnEngine::release() {
-  if (input_buf_) { delete[] input_buf_; input_buf_ = nullptr; }
-  // outputs released in each run(), just in case:
-  if (initialized_ && ctx_ != 0) {
-    rknn_outputs_release(ctx_, io_num_.n_output, outputs_);
+void RknnEngine::release_outputs() {
+  if (!outputs_ready_) return;
+  rknn_outputs_release(ctx_, io_num_.n_output, outputs_);
+  outputs_ready_ = false;
+  for (auto& output : outputs_) {
+    output.buf = nullptr;
+    output.size = 0;
   }
+}
+
+void RknnEngine::release() {
+  release_outputs();
   if (ctx_ != 0) { rknn_destroy(ctx_); ctx_ = 0; }
   initialized_ = false;
 }

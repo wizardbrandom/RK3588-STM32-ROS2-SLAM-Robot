@@ -1,7 +1,10 @@
 // object_detector_node.cpp — /camera/color/image_raw → NPU → /detections
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/core.hpp>
@@ -12,6 +15,8 @@
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <vision_msgs/msg/object_hypothesis_with_pose.hpp>
 
+#include "robot_ai/image_pipeline.hpp"
+#include "robot_ai/object_detector.hpp"
 #include "robot_ai/rknn_engine.hpp"
 #include "robot_ai/yolo_postprocess.hpp"
 
@@ -51,12 +56,13 @@ public:
     }
     model_w_ = engine_.input_width();
     model_h_ = engine_.input_height();
+    pool_ = std::make_unique<robot_ai::ImagePool>(kBuffers, cv::Size(model_w_, model_h_));
     RCLCPP_INFO(get_logger(), "Model: %dx%d, %d outputs, quant=%d",
                 model_w_, model_h_, engine_.num_outputs(),
                 engine_.is_quantized() ? 1 : 0);
 
     sub_img_ = create_subscription<sensor_msgs::msg::Image>(
-      "/camera/color/image_raw", rclcpp::SensorDataQoS(),
+      "/camera/color/image_raw", rclcpp::SensorDataQoS().keep_last(1),
       std::bind(&ObjectDetectorNode::on_image, this, std::placeholders::_1));
 
     pub_dets_ = create_publisher<vision_msgs::msg::Detection2DArray>(
@@ -65,43 +71,91 @@ public:
     if (pub_annot_)
       pub_annot_img_ = create_publisher<sensor_msgs::msg::Image>("/detection_image", 10);
 
-    RCLCPP_INFO(get_logger(), "Ready");
+    try {
+      preprocess_thread_ = std::thread(&ObjectDetectorNode::preprocess_loop, this);
+      inference_thread_ = std::thread(&ObjectDetectorNode::inference_loop, this);
+    } catch (...) {
+      stop();
+      throw;
+    }
+    RCLCPP_INFO(get_logger(), "Ready (%zu RGB buffers, latest frame only)", kBuffers);
   }
 
+  ~ObjectDetectorNode() override { stop(); }
+
 private:
+  using Clock = std::chrono::steady_clock;
+  static constexpr size_t kBuffers = 4;
+  struct Received {
+    sensor_msgs::msg::Image::ConstSharedPtr msg;
+    Clock::time_point received;
+  };
+  struct Prepared {
+    cv_bridge::CvImageConstPtr rgb;
+    robot_ai::ImagePool::Lease input;
+    Clock::time_point received;
+  };
+
+  void stop() {
+    incoming_.close();
+    prepared_.close();
+    if (preprocess_thread_.joinable()) preprocess_thread_.join();
+    if (inference_thread_.joinable()) inference_thread_.join();
+  }
+
   void on_image(const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
-    cv::Mat frame;
-    try {
-      frame = cv_bridge::toCvCopy(msg, "rgb8")->image;
-    } catch (const cv_bridge::Exception& e) {
-      RCLCPP_ERROR(get_logger(), "cv_bridge: %s", e.what());
-      return;
+    ++received_;
+    if (incoming_.push({msg, Clock::now()})) ++input_drops_;
+  }
+
+  void preprocess_loop() {
+    while (auto raw = incoming_.take()) {
+      try {
+        // Retain the owner, including when cv_bridge converts non-RGB input.
+        auto rgb = cv_bridge::toCvShare(raw->msg, "rgb8");
+        auto input = pool_->acquire();
+        if (!input) {
+          ++pool_drops_;
+          continue;
+        }
+        robot_ai::letterbox(rgb->image, *input);
+        if (prepared_.push({std::move(rgb), std::move(input), raw->received})) {
+          ++prepared_drops_;
+        }
+      } catch (const std::exception& e) {
+        ++errors_;
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "Preprocess: %s", e.what());
+      }
     }
+  }
 
-    // Letterbox to model size (pad black for rga compatibility)
-    float scale = std::min(static_cast<float>(model_w_) / frame.cols,
-                           static_cast<float>(model_h_) / frame.rows);
-    cv::Mat resized;
-    cv::resize(frame, resized, cv::Size(), scale, scale, cv::INTER_LINEAR);
-    int dw = model_w_ - resized.cols;
-    int dh = model_h_ - resized.rows;
-    cv::Mat letterbox;
-    cv::copyMakeBorder(resized, letterbox, dh / 2, dh - dh / 2, dw / 2, dw - dw / 2,
-                       cv::BORDER_CONSTANT, cv::Scalar(0, 0, 0));
+  void inference_loop() {
+    // One owner for the RKNN context and its outputs, through postprocessing.
+    while (auto frame = prepared_.take()) {
+      try {
+        process(*frame);
+      } catch (const std::exception& e) {
+        ++errors_;
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "Detection: %s", e.what());
+      }
+    }
+  }
 
-    // Inference
-    auto t0 = std::chrono::steady_clock::now();
-    if (!engine_.run(letterbox.data)) {
+  void process(const Prepared& item) {
+    const auto& rgb = *item.rgb;
+    const auto& input = *item.input;
+    auto t0 = Clock::now();
+    if (!input.isContinuous() || !engine_.run(input.data, input.total() * input.elemSize())) {
+      ++errors_;
       RCLCPP_ERROR(get_logger(), "Inference failed");
       return;
     }
-    double ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
+    const auto inferred = Clock::now();
 
     // Build per-output buffer pointers + dims for postprocess
     int n_out = engine_.num_outputs();
-    std::vector<float*> bufs(n_out);
-    std::vector<int>    dims(n_out * 4);
+    std::array<float*, 9> bufs;
+    std::array<int, 36> dims;
     for (int i = 0; i < n_out; i++) {
       bufs[i] = reinterpret_cast<float*>(engine_.output_buf(i)->buf);
       const auto& attr = engine_.output_attr(i);
@@ -114,12 +168,12 @@ private:
     auto dets = robot_ai::yolo_postprocess(
         bufs.data(), dims.data(),
         engine_.is_quantized(), nullptr, nullptr,
-        model_w_, model_h_, frame.cols, frame.rows,
+        model_w_, model_h_, rgb.image.cols, rgb.image.rows,
         conf_thresh_, nms_thresh_);
 
     // Publish Detection2DArray
     vision_msgs::msg::Detection2DArray arr;
-    arr.header = msg->header;
+    arr.header = rgb.header;
     arr.header.frame_id = "camera_color_frame";
     for (const auto& d : dets) {
       vision_msgs::msg::Detection2D det2d;
@@ -136,9 +190,14 @@ private:
       arr.detections.push_back(det2d);
     }
     pub_dets_->publish(arr);
+    record_latency(item.received, inferred - t0, rgb.header.stamp);
 
     // Annotated image (only if someone subscribed)
     if (pub_annot_ && pub_annot_img_->get_subscription_count() > 0) {
+      // Draw directly on the outgoing copy, never on the shared camera frame.
+      auto anno = std::make_unique<sensor_msgs::msg::Image>();
+      rgb.toImageMsg(*anno);
+      cv::Mat frame(anno->height, anno->width, CV_8UC3, anno->data.data(), anno->step);
       for (const auto& d : dets) {
         cv::rectangle(frame, cv::Point(static_cast<int>(d.x1), static_cast<int>(d.y1)),
                       cv::Point(static_cast<int>(d.x2), static_cast<int>(d.y2)),
@@ -149,12 +208,41 @@ private:
         cv::putText(frame, buf, cv::Point(static_cast<int>(d.x1), static_cast<int>(d.y1) - 5),
                     cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
       }
-      auto anno = cv_bridge::CvImage(msg->header, "rgb8", frame).toImageMsg();
-      pub_annot_img_->publish(*anno);
+      pub_annot_img_->publish(std::move(anno));
     }
-
-    RCLCPP_INFO(get_logger(), "%zu dets, %.1f ms", dets.size(), ms);
   }
+
+  void record_latency(Clock::time_point start, Clock::duration inference,
+                      const builtin_interfaces::msg::Time& stamp) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    const double latency = Ms(Clock::now() - start).count();
+    samples_[sample_count_++] = latency;
+    latency_sum_ += latency;
+    inference_sum_ += Ms(inference).count();
+    if (sample_count_ < samples_.size()) return;
+    std::sort(samples_.begin(), samples_.end());
+    const auto stamp_ns = stamp.sec >= 0 ? rclcpp::Time(stamp).nanoseconds() : 0;
+    const auto age_ns = now().nanoseconds() - stamp_ns;
+    RCLCPP_INFO(get_logger(),
+      "last 100 frames: callback->detections mean=%.2f p99=%.2f inference=%.2f "
+      "last_age=%.2f ms; total received=%zu dropped(raw/ready/pool)=%zu/%zu/%zu "
+      "errors=%zu pool_peak=%zu/%zu",
+      latency_sum_ / sample_count_, samples_[98], inference_sum_ / sample_count_,
+      stamp_ns > 0 && age_ns >= 0 ? age_ns / 1e6 : -1.0,
+      received_.load(), input_drops_.load(), prepared_drops_.load(), pool_drops_.load(),
+      errors_.load(), pool_->peak(), kBuffers);
+    sample_count_ = 0;
+    latency_sum_ = inference_sum_ = 0;
+  }
+
+  std::unique_ptr<robot_ai::ImagePool> pool_;
+  robot_ai::LatestSlot<Received> incoming_;
+  robot_ai::LatestSlot<Prepared> prepared_;
+  std::thread preprocess_thread_, inference_thread_;
+  std::atomic<size_t> received_{0}, input_drops_{0}, prepared_drops_{0}, pool_drops_{0}, errors_{0};
+  std::array<double, 100> samples_{};
+  size_t sample_count_ = 0;
+  double latency_sum_ = 0, inference_sum_ = 0;
 
   robot_ai::RknnEngine engine_;
   int model_w_ = 640, model_h_ = 640;
@@ -167,13 +255,6 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_annot_img_;
 };
 
-int main(int argc, char** argv) {
-  rclcpp::init(argc, argv);
-  fprintf(stderr, "--- creating node ---\n");
-  auto node = std::make_shared<ObjectDetectorNode>();
-  fprintf(stderr, "--- node created, spinning ---\n");
-  rclcpp::spin(node);
-  fprintf(stderr, "--- spin done ---\n");
-  rclcpp::shutdown();
-  return 0;
+rclcpp::Node::SharedPtr robot_ai::make_detector(const rclcpp::NodeOptions& opts) {
+  return std::make_shared<ObjectDetectorNode>(opts);
 }

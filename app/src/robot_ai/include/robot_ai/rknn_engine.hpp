@@ -3,7 +3,7 @@
 
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <cstddef>
 
 #include "robot_ai/rknn_api.h"
 
@@ -12,10 +12,13 @@ namespace robot_ai {
 class RknnEngine {
 public:
   RknnEngine() = default;
+  RknnEngine(const RknnEngine&) = delete;
+  RknnEngine& operator=(const RknnEngine&) = delete;
   ~RknnEngine();
 
   bool init(const std::string& model_path, rknn_core_mask core_mask = RKNN_NPU_CORE_AUTO);
-  bool run(const uint8_t* img_data);
+  // Borrows packed RGB pixels for this synchronous call only.
+  bool run(uint8_t* img_data, size_t bytes);
 
   int input_width()  const { return input_attr_.dims[2]; }
   int input_height() const { return input_attr_.dims[1]; }
@@ -34,7 +37,8 @@ private:
   rknn_tensor_attr      output_attrs_[9] = {};
   rknn_tensor_attr      input_attr_ = {};
   rknn_input_output_num io_num_ = {};
-  uint8_t*              input_buf_ = nullptr;
+  bool outputs_ready_ = false;
+  void release_outputs();
   bool initialized_ = false;
   bool is_quant_ = false;
 };
